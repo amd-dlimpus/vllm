@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Softcapped SwiGLU of the Inkling2 experts, fused with the down-projection
-input quantization (NVFP4 or MXFP8)."""
+input quantization (NVFP4 or MXFP8, or MXFP4 for A4W4 prefill)."""
 
 import torch
 
@@ -72,6 +72,7 @@ def _quantize_part(
     TILE: tl.constexpr,
     NVFP4: tl.constexpr,
     BF16: tl.constexpr,
+    FP4: tl.constexpr,
 ):
     if BF16:
         tl.store(Values + row * N + start + tl.arange(0, BLOCK), y.to(tl.bfloat16))
@@ -82,7 +83,7 @@ def _quantize_part(
         )
         _store_block(Values, Scales, row, start, packed, scales, N, BLOCK, 0)
     else:
-        values, exponent = _mxfp8_block(tl.reshape(y, (BLOCK // 32, 32)))
+        values, exponent = _mxfp8_block(tl.reshape(y, (BLOCK // 32, 32)), FP4)
         _store_mxfp8_block(Values, Scales, row, start, values, exponent, N, BLOCK, TILE)
 
 
@@ -121,6 +122,7 @@ def _situ_quantize_kernel(
     TILE: tl.constexpr,
     NVFP4: tl.constexpr,
     BF16: tl.constexpr,
+    FP4: tl.constexpr = False,
 ):
     # Each program quantizes columns [start, start + HEAD + TAIL) of its rows
     # (NVFP4: whole rows, for the row amax).
@@ -164,6 +166,7 @@ def _situ_quantize_kernel(
             TILE,
             NVFP4,
             BF16,
+            FP4,
         )
         if TAIL > 0:
             _quantize_part(
@@ -180,6 +183,7 @@ def _situ_quantize_kernel(
                 TILE,
                 NVFP4,
                 BF16,
+                FP4,
             )
         r += tl.num_programs(0)
         row, gamma, w_amax = _row_inputs(
@@ -197,10 +201,11 @@ def swiglu_quantize(
     weight_amax: torch.Tensor | None = None,
     weight_denominator: torch.Tensor | None = None,
     bf16: bool = False,
+    fp4: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """Quantized (NVFP4 with `weight_amax`, else MXFP8; with `bf16`, not
-    quantized) bf16 `softcap(gate) * sigmoid(gate) * softcap(up) * gamma`,
-    computed in fp32.
+    """Quantized (NVFP4 with `weight_amax`, else MXFP8, or MXFP4 with `fp4`;
+    with `bf16`, not quantized) bf16
+    `softcap(gate) * sigmoid(gate) * softcap(up) * gamma`, computed in fp32.
 
     `x` is [M, 2N] with interleaved (gate, up) columns in the expert layout
     of `tile`-row GEMM tiles. `rows` holds the routed rows (the others are
@@ -230,6 +235,10 @@ def swiglu_quantize(
             (num_rows, n // 16), dtype=torch.float8_e4m3fn, device=x.device
         )
         row_scales = torch.empty(num_rows, dtype=torch.float32, device=x.device)
+    elif fp4:
+        values = torch.empty((num_rows, n // 2), dtype=torch.uint8, device=x.device)
+        scales = torch.empty((num_rows, n // 32), dtype=torch.uint8, device=x.device)
+        row_scales = None
     else:
         values = torch.empty((num_rows, n), dtype=torch.float8_e4m3fn, device=x.device)
         scales = torch.empty((num_rows, n // 32), dtype=torch.uint8, device=x.device)
@@ -253,6 +262,7 @@ def swiglu_quantize(
         TILE=tile,
         NVFP4=nvfp4,
         BF16=bf16,
+        FP4=fp4,
         num_warps=2,
         enable_fp_fusion=False,
     )
