@@ -791,15 +791,15 @@ Some models are supported only via the [Transformers modeling backend](#transfor
 !!! note
     On ROCm, `Inkling2ForConditionalGeneration` and Inkling 2 Mini
     (`Inkling2LoopForConditionalGeneration`) run on CDNA3 (MI300 series), CDNA4
-    (MI350 series) and RDNA4 (gfx1200/gfx1201, e.g. AMD Radeon AI PRO R9700), with
-    NVFP4 or MXFP8 routed experts. Inkling 2 Small is validated at
+    (MI350 series) and RDNA4 (gfx1200/gfx1201, e.g. AMD Radeon AI PRO R9700).
+    Outside CDNA4 they need a checkpoint whose routed experts are all MXFP8, such as
+    `thinkingmachines/Inkling-2-Small-MXFP8`. On CDNA4 the NVFP4 experts of
+    `thinkingmachines/Inkling-2-Small` also load: they are requantized to MXFP4 at load
+    time and run with MXFP8 activations (validated at `--tensor-parallel-size 8` on
+    MI355X). The MXFP8 checkpoint is validated at
     `--tensor-parallel-size 4` on MI355X and `--tensor-parallel-size 8` on MI300X, with
     DSpark speculative decoding enabled by the same `--speculative-config` as on CUDA.
     LoRA and `--enable-return-routed-experts` are not supported on ROCm.
-    MXFP8 experts quantize their activations on CDNA3 and CDNA4 (W8A8); NVFP4 experts,
-    and every expert on RDNA4, use bf16 activations (W4A16/W8A16). Set
-    `VLLM_INKLING2_ROCM_ACT_QUANT=1` to quantize the activations of every expert
-    (matching the NVIDIA Blackwell path), or `0` to keep all of them in bf16.
 
 !!! note
     For `InternVLChatModel`, only InternVL2.5 with Qwen2.5 text backbone (`OpenGVLab/InternVL2.5-1B` etc.), InternVL3 and InternVL3.5 have video inputs support currently.
