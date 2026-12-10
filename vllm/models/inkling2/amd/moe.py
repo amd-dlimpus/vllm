@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inkling2 mixture-of-experts layer (routed experts only, MXFP8, or NVFP4
-checkpoints requantized to MXFP4 at load on gfx950).
+checkpoints requantized to MXFP4 at load on gfx950, or MXFP4 from AMD Quark
+exports, on gfx950).
 
 Experts are sharded contiguously over the TP group (EP size = TP size); each
 rank returns the full all-reduced bf16 output. Checkpoint names under
 `model.llm.layers.N.mlp` map 1:1 to parameters, in the checkpoint's layout
 (NVFP4 layers hold MXFP4 in the same tensors once loaded).
 """
+
+from typing import Literal
 
 import torch
 from torch import nn
@@ -26,6 +29,8 @@ from .ops import triton_bmm
 from .ops.activation import swiglu_quantize
 from .ops.moe import NUM_COUNTERS, combine, route
 from .ops.mxfp4 import mx_scale_view, nvfp4_to_mxfp4
+
+QuantFormat = Literal["nvfp4", "mxfp8", "mxfp4"]
 
 
 class Inkling2Gate(nn.Module):
@@ -51,12 +56,13 @@ class Inkling2Gate(nn.Module):
 
 
 class Inkling2Experts(nn.Module):
-    def __init__(self, config, nvfp4: bool = False) -> None:
+    def __init__(self, config, quant_format: QuantFormat = "mxfp8") -> None:
         super().__init__()
         # NVFP4 checkpoint layers load as stored and are requantized to MXFP4
         # in place by `process_weights_after_loading`, after every
-        # load or reload of their tensors.
-        self.nvfp4 = nvfp4
+        # load or reload of their tensors. MXFP4 (Quark) layers are stored in
+        # that layout already.
+        nvfp4 = self.nvfp4 = quant_format == "nvfp4"
         self._requantized = False
         # The weight loaders mark fresh NVFP4 bytes; load plans write past
         # them, so they refuse these layers as quantized on load.
@@ -71,8 +77,12 @@ class Inkling2Experts(nn.Module):
         hidden, inter = config.hidden_size, config.intermediate_size
         self.hidden_size, self.intermediate_size = hidden, inter
         for name, (n, k) in (("w13", (2 * inter, hidden)), ("w2", (hidden, inter))):
-            if not nvfp4:
+            if quant_format == "mxfp8":
                 self._register(f"{name}_weight", (n, k), torch.float8_e4m3fn)
+                self._register(f"{name}_weight_scale", (n, k // 32), torch.uint8)
+                continue
+            if quant_format == "mxfp4":
+                self._register(f"{name}_weight", (n, k // 2), torch.uint8)
                 self._register(f"{name}_weight_scale", (n, k // 32), torch.uint8)
                 continue
             self._register(f"{name}_weight", (n, k // 2), torch.uint8)
@@ -173,11 +183,11 @@ class Inkling2Experts(nn.Module):
 
 
 class Inkling2MoE(nn.Module):
-    def __init__(self, config, nvfp4: bool = False) -> None:
+    def __init__(self, config, quant_format: QuantFormat = "mxfp8") -> None:
         super().__init__()
         assert config.n_shared_experts == 0
         self.gate = Inkling2Gate(config)
-        self.experts = Inkling2Experts(config, nvfp4)
+        self.experts = Inkling2Experts(config, quant_format)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """bf16 [T, H] -> bf16 [T, H], reduced over the expert-parallel group.

@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Per-tensor precision metadata of Inkling2 checkpoints (hf_quant_config.json).
+"""Per-tensor precision metadata of Inkling2 checkpoints (hf_quant_config.json),
+or the `quantization_config` of an AMD Quark export in the release layout.
 
-Only the routed experts are quantized (NVFP4 or MXFP8); they are handled by
-`Inkling2MoE`. Every other layer runs unquantized.
+Only the routed experts are quantized (NVFP4 or MXFP8; MXFP4 in Quark exports);
+they are handled by `Inkling2MoE`. Every other layer runs unquantized.
 """
 
 from __future__ import annotations
 
-from typing import Any
+import fnmatch
+from typing import Any, Literal
 
 import torch
 
@@ -21,11 +23,81 @@ from vllm.models.inkling2.configs import INKLING2_ARCHITECTURES
 
 _COMPUTE_DTYPES = ("float32", "bfloat16", "mxfp8", "nvfp4")
 
+# The fields of a Quark MXFP4 (W4A4) export that define its stored format.
+_QUARK_MXFP4_WEIGHT = dict(
+    dtype="fp4",
+    qscheme="per_group",
+    group_size=32,
+    ch_axis=-1,
+    scale_format="e8m0",
+    is_dynamic=False,
+)
+_QUARK_MXFP4_INPUT = {**_QUARK_MXFP4_WEIGHT, "is_dynamic": True}
+
+
+def _check_quark_spec(what: str, spec: Any, expected: dict[str, Any]) -> None:
+    if not isinstance(spec, dict):
+        raise ValueError(f"Quark {what} must be a dict, got {spec!r}")
+    for key, value in expected.items():
+        if spec.get(key) != value:
+            raise ValueError(
+                f"Quark {what}.{key} is {spec.get(key)!r}; Inkling2 serves "
+                f"MXFP4 exports with {key}={value!r}"
+            )
+
+
+def _check_quark_export(config: dict[str, Any]) -> None:
+    """Accept only what the ROCm MXFP4 experts serve: real-quantized MXFP4
+    (W4A4) experts, everything else excluded and kept in bf16."""
+    export = config.get("export") or {}
+    if export.get("weight_format") != "real_quantized":
+        raise ValueError("Inkling2 serves real_quantized Quark exports only")
+    if export.get("kv_cache_group"):
+        raise ValueError(
+            "Inkling2 Quark exports with a quantized KV cache are unsupported"
+        )
+    if config.get("layer_quant_config") or config.get("layer_type_quant_config"):
+        raise ValueError(
+            "Inkling2 Quark exports with per-layer specs (such as FP8 attention) "
+            "are unsupported; only MXFP4 experts are"
+        )
+    global_config = config.get("global_quant_config") or {}
+    _check_quark_spec(
+        "global_quant_config.weight", global_config.get("weight"), _QUARK_MXFP4_WEIGHT
+    )
+    _check_quark_spec(
+        "global_quant_config.input_tensors",
+        global_config.get("input_tensors"),
+        _QUARK_MXFP4_INPUT,
+    )
+    exclude = config.get("exclude") or []
+
+    def excluded(name: str) -> bool:
+        return any(fnmatch.fnmatchcase(name, pattern) for pattern in exclude)
+
+    if excluded("model.llm.layers.0.mlp.experts"):
+        raise ValueError("Inkling2 Quark export excludes the routed experts")
+    for name in ("model.llm.layers.0.attn.wq_du", "model.llm.layers.0.mlp.gate"):
+        if not excluded(name):
+            raise ValueError(
+                f"Inkling2 Quark export quantizes {name}, which runs in bf16"
+            )
+
 
 class Inkling2QuantConfig(QuantizationConfig):
     def __init__(self, config: dict[str, Any]) -> None:
         super().__init__()
         self.mxfp8_weights: set[str] = set()
+        # Quark exports (config.json `quant_method: quark`): MXFP4 experts in
+        # every layer, in the release's tensor names and layout.
+        self.quark_mxfp4 = config.get("quant_method") == "quark"
+        if self.quark_mxfp4:
+            from vllm.platforms import current_platform
+
+            if not current_platform.is_rocm():
+                raise ValueError("Inkling2 Quark MXFP4 exports are served on ROCm only")
+            _check_quark_export(config)
+            return
         for group in config["model"]["parameter_groups"]:
             compute = group["compute_dtype"]
             if compute not in _COMPUTE_DTYPES:
@@ -72,6 +144,12 @@ class Inkling2QuantConfig(QuantizationConfig):
         self, layer: torch.nn.Module, prefix: str
     ) -> QuantizeMethodBase | None:
         return None
+
+    def expert_format(self, layer_id: int) -> Literal["nvfp4", "mxfp8", "mxfp4"]:
+        """`Inkling2MoE` quant format of a layer's routed experts."""
+        if self.quark_mxfp4:
+            return "mxfp4"
+        return "mxfp8" if self.is_mxfp8_layer(layer_id) else "nvfp4"
 
     def is_mxfp8_layer(self, layer_id: int) -> bool:
         name = f"model.llm.layers.{layer_id}.mlp.experts.w13_weight"

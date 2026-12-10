@@ -817,7 +817,7 @@ MOE_CONFIG = SimpleNamespace(
 
 def _random_moe_weights(fmt: str) -> dict[str, torch.Tensor]:
     torch.manual_seed(0)
-    random_q = random_nvfp4 if fmt == "nvfp4" else random_mxfp8
+    random_q = {"nvfp4": random_nvfp4, "mxfp4": random_mxfp4}.get(fmt, random_mxfp8)
     weights = {
         "gate.weight": (torch.randn(16, 512, device="cuda") * 0.05).bfloat16(),
         "gate.bias": torch.randn(16, device="cuda") * 0.01,
@@ -838,9 +838,8 @@ def _build_moe(
 ) -> "Inkling2MoE":
     if a16:
         pytest.skip("The ROCm experts have no bf16-activation mode (#72263)")
-    args = (MOE_CONFIG, fmt == "nvfp4") if _is_rocm else (MOE_CONFIG, fmt)
     with torch.device("cuda"):
-        moe = moe_module.Inkling2MoE(*args)
+        moe = moe_module.Inkling2MoE(MOE_CONFIG, fmt)
     for name, param in moe.named_parameters():
         param.weight_loader(param, weights[name])
     moe.experts.process_weights_after_loading()
@@ -982,6 +981,27 @@ def test_nvfp4_layer_reload_keeps_parameters(dist_init):
     fresh = _build_moe("nvfp4", weights)
     x = torch.randn(33, 512, device="cuda").bfloat16()
     torch.testing.assert_close(moe(x), fresh(x), atol=0, rtol=0)
+
+
+@requires_gfx950
+@pytest.mark.parametrize("prefill", [False, True])
+@pytest.mark.parametrize("tokens", [5, 33])
+def test_quark_mxfp4_layer_matches_reference(dist_init, tokens: int, prefill: bool):
+    """A Quark MXFP4 layer keeps its tensors as stored (the layout NVFP4
+    layers are requantized to) and runs A8W4, or A4W4 on prefill tiles."""
+    weights = _random_moe_weights("mxfp4")
+    moe = _build_moe("mxfp4", weights)
+    params = dict(moe.named_parameters())
+    assert all(torch.equal(params[name], w) for name, w in weights.items())
+    if prefill:
+        tokens = next(t for t in range(64, 4096) if moe.experts.plan(t).tile >= 128)
+    assert moe.experts.a4w4(moe.experts.plan(tokens)) == prefill
+    x = torch.randn(tokens, 512, device="cuda").bfloat16()
+    out = moe(x)
+    ref = _moe_reference(moe, weights, x, MOE_CONFIG)
+    scale = ref.abs().max().item()
+    assert scale > 0.1
+    torch.testing.assert_close(out, ref, atol=1e-2 * scale, rtol=2e-2)
 
 
 @pytest.mark.parametrize(

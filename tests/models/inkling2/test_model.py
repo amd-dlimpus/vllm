@@ -702,6 +702,86 @@ def test_released_checkpoint_quant_config(tmp_path, quant_algo):
     ]
 
 
+_QUARK_MXFP4_SPEC = {
+    "dtype": "fp4",
+    "qscheme": "per_group",
+    "ch_axis": -1,
+    "group_size": 32,
+    "round_method": "half_even",
+    "scale_format": "e8m0",
+    "scale_calculation_mode": "even",
+}
+# The config.json `quantization_config` of an AMD Quark MXFP4 (RTN) export of
+# Inkling-2-Mini (Quark 0.13, file-to-file), with its exclude list trimmed.
+QUARK_MXFP4_QUANTIZATION_CONFIG = {
+    "quant_method": "quark",
+    "global_quant_config": {
+        "weight": {**_QUARK_MXFP4_SPEC, "is_dynamic": False},
+        "input_tensors": {**_QUARK_MXFP4_SPEC, "is_dynamic": True},
+        "output_tensors": None,
+        "bias": None,
+    },
+    "exclude": ["*attn*", "*embed*", "*message_gate*", "*mlp.gate", "*sconv*"]
+    + ["*visual*", "lm_head", "markov_head.*", "mtp*"],
+    "layer_quant_config": {},
+    "layer_type_quant_config": {},
+    "kv_cache_quant_config": {},
+    "export": {
+        "kv_cache_group": [],
+        "pack_method": "reorder",
+        "weight_format": "real_quantized",
+    },
+}
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="Quark exports are ROCm's")
+def test_quark_mxfp4_export_quant_config(tmp_path):
+    """A Quark export's config.json `quantization_config` (no
+    hf_quant_config.json) selects Inkling2's MXFP4 experts in every layer."""
+    from vllm.config import LoadConfig, ModelConfig
+    from vllm.model_executor.model_loader.weight_utils import get_quant_config
+    from vllm.models.inkling2.quant_config import Inkling2QuantConfig
+
+    config = {**TINY_CONFIG, "quantization_config": QUARK_MXFP4_QUANTIZATION_CONFIG}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    model_config = ModelConfig(
+        model=str(tmp_path), skip_tokenizer_init=True, tokenizer_mode="hf"
+    )
+    assert model_config.quantization == "inkling2"
+    quant_config = get_quant_config(model_config, LoadConfig())
+    assert isinstance(quant_config, Inkling2QuantConfig)
+    assert [quant_config.expert_format(i) for i in range(2)] == ["mxfp4"] * 2
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="Quark exports are ROCm's")
+@pytest.mark.parametrize(
+    "change,message",
+    [
+        (
+            {"layer_quant_config": {"model.llm.layers.*.attn.wq_du": {}}},
+            "per-layer specs",
+        ),
+        (
+            {
+                "global_quant_config": {
+                    "weight": {"dtype": "int4", "group_size": 128},
+                    "input_tensors": None,
+                }
+            },
+            "dtype",
+        ),
+        ({"exclude": ["*attn*", "*mlp.gate", "*mlp.experts*"]}, "excludes the routed"),
+        ({"exclude": ["*mlp.gate"]}, "attn.wq_du"),
+        ({"export": {"weight_format": "fake_quantized"}}, "real_quantized"),
+    ],
+)
+def test_quark_export_rejects_unsupported(change, message):
+    from vllm.models.inkling2.quant_config import Inkling2QuantConfig
+
+    with pytest.raises(ValueError, match=message):
+        Inkling2QuantConfig({**QUARK_MXFP4_QUANTIZATION_CONFIG, **change})
+
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="the low-M head is CUDA's")
 @pytest.mark.parametrize("tokens", [1, 8, 17])
 @requires_hopper_or_blackwell

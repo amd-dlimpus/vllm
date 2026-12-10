@@ -801,7 +801,9 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     `thinkingmachines/Inkling-2-Small-MXFP8`. On CDNA4 the NVFP4 experts of
     `thinkingmachines/Inkling-2-Small` also load: they are requantized to MXFP4 at load
     time and run with MXFP8 activations (validated at `--tensor-parallel-size 8` on
-    MI355X). The MXFP8 checkpoint is validated at
+    MI355X). AMD Quark MXFP4 exports (`quant_method: quark`, MXFP4 routed experts,
+    everything else BF16) load on CDNA4 too, and their experts run as stored, the same
+    way. The MXFP8 checkpoint is validated at
     `--tensor-parallel-size 4` on MI355X and `--tensor-parallel-size 8` on MI300X, with
     DSpark speculative decoding enabled by the same `--speculative-config` as on CUDA.
     LoRA and `--enable-return-routed-experts` are not supported on ROCm.

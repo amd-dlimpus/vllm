@@ -251,8 +251,11 @@ def get_quant_config(
             model_config.quantization == "modelopt_mixed"
             and "quantized_layers" not in hf_quant_config
         ) or (
-            # Inkling2's per-tensor precisions are only in hf_quant_config.json.
-            model_config.quantization == "inkling2" and "model" not in hf_quant_config
+            # Inkling2's per-tensor precisions are only in hf_quant_config.json,
+            # except in Quark exports, whose config.json has them.
+            model_config.quantization == "inkling2"
+            and "model" not in hf_quant_config
+            and hf_quant_config.get("quant_method") != "quark"
         ):
             pass  # fall through to file-based loading below
         else:
