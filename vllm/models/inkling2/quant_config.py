@@ -3,8 +3,8 @@
 """Per-tensor precision metadata of Inkling2 checkpoints (hf_quant_config.json),
 or the `quantization_config` of an AMD Quark export in the release layout.
 
-Only the routed experts are quantized (NVFP4 or MXFP8; MXFP4 in Quark exports);
-they are handled by `Inkling2MoE`. Every other layer runs unquantized.
+Only the routed experts are quantized (NVFP4 or MXFP8; MXFP4 or UINT4 in Quark
+exports); they are handled by `Inkling2MoE`. Every other layer runs unquantized.
 """
 
 from __future__ import annotations
@@ -33,22 +33,37 @@ _QUARK_MXFP4_WEIGHT = dict(
     is_dynamic=False,
 )
 _QUARK_MXFP4_INPUT = {**_QUARK_MXFP4_WEIGHT, "is_dynamic": True}
+# The same of a Quark UINT4 (W4A16, uint4_wo_128) export: asymmetric, one
+# scale and zero point per 128 weights; the activations stay bf16.
+_QUARK_UINT4_WEIGHT = dict(
+    dtype="uint4",
+    qscheme="per_group",
+    group_size=128,
+    ch_axis=-1,
+    symmetric=False,
+    is_dynamic=False,
+)
+
+QuarkFormat = Literal["mxfp4", "uint4"]
 
 
-def _check_quark_spec(what: str, spec: Any, expected: dict[str, Any]) -> None:
+def _check_quark_spec(
+    what: str, spec: Any, expected: dict[str, Any], fmt: QuarkFormat
+) -> None:
     if not isinstance(spec, dict):
         raise ValueError(f"Quark {what} must be a dict, got {spec!r}")
     for key, value in expected.items():
         if spec.get(key) != value:
             raise ValueError(
                 f"Quark {what}.{key} is {spec.get(key)!r}; Inkling2 serves "
-                f"MXFP4 exports with {key}={value!r}"
+                f"{fmt.upper()} exports with {key}={value!r}"
             )
 
 
-def _check_quark_export(config: dict[str, Any]) -> None:
-    """Accept only what the ROCm MXFP4 experts serve: real-quantized MXFP4
-    (W4A4) experts, everything else excluded and kept in bf16."""
+def _check_quark_export(config: dict[str, Any]) -> QuarkFormat:
+    """Accept only what the ROCm experts serve: real-quantized MXFP4 (W4A4)
+    or UINT4 (W4A16) experts, everything else excluded and kept in bf16.
+    Returns the experts' format."""
     export = config.get("export") or {}
     if export.get("weight_format") != "real_quantized":
         raise ValueError("Inkling2 serves real_quantized Quark exports only")
@@ -59,17 +74,34 @@ def _check_quark_export(config: dict[str, Any]) -> None:
     if config.get("layer_quant_config") or config.get("layer_type_quant_config"):
         raise ValueError(
             "Inkling2 Quark exports with per-layer specs (such as FP8 attention) "
-            "are unsupported; only MXFP4 experts are"
+            "are unsupported; only quantized experts are"
         )
     global_config = config.get("global_quant_config") or {}
-    _check_quark_spec(
-        "global_quant_config.weight", global_config.get("weight"), _QUARK_MXFP4_WEIGHT
+    weight = global_config.get("weight")
+    fmt: QuarkFormat = (
+        "uint4"
+        if isinstance(weight, dict) and weight.get("dtype") == "uint4"
+        else "mxfp4"
     )
-    _check_quark_spec(
-        "global_quant_config.input_tensors",
-        global_config.get("input_tensors"),
-        _QUARK_MXFP4_INPUT,
-    )
+    if fmt == "uint4":
+        _check_quark_spec(
+            "global_quant_config.weight", weight, _QUARK_UINT4_WEIGHT, fmt
+        )
+        if global_config.get("input_tensors") is not None:
+            raise ValueError(
+                "Quark global_quant_config.input_tensors must be null for UINT4 "
+                "exports (W4A16)"
+            )
+    else:
+        _check_quark_spec(
+            "global_quant_config.weight", weight, _QUARK_MXFP4_WEIGHT, fmt
+        )
+        _check_quark_spec(
+            "global_quant_config.input_tensors",
+            global_config.get("input_tensors"),
+            _QUARK_MXFP4_INPUT,
+            fmt,
+        )
     exclude = config.get("exclude") or []
 
     def excluded(name: str) -> bool:
@@ -82,21 +114,22 @@ def _check_quark_export(config: dict[str, Any]) -> None:
             raise ValueError(
                 f"Inkling2 Quark export quantizes {name}, which runs in bf16"
             )
+    return fmt
 
 
 class Inkling2QuantConfig(QuantizationConfig):
     def __init__(self, config: dict[str, Any]) -> None:
         super().__init__()
         self.mxfp8_weights: set[str] = set()
-        # Quark exports (config.json `quant_method: quark`): MXFP4 experts in
-        # every layer, in the release's tensor names and layout.
-        self.quark_mxfp4 = config.get("quant_method") == "quark"
-        if self.quark_mxfp4:
+        # Quark exports (config.json `quant_method: quark`): MXFP4 or UINT4
+        # experts in every layer, in the release's tensor names and layout.
+        self.quark_format: QuarkFormat | None = None
+        if config.get("quant_method") == "quark":
             from vllm.platforms import current_platform
 
             if not current_platform.is_rocm():
-                raise ValueError("Inkling2 Quark MXFP4 exports are served on ROCm only")
-            _check_quark_export(config)
+                raise ValueError("Inkling2 Quark exports are served on ROCm only")
+            self.quark_format = _check_quark_export(config)
             return
         for group in config["model"]["parameter_groups"]:
             compute = group["compute_dtype"]
@@ -145,10 +178,12 @@ class Inkling2QuantConfig(QuantizationConfig):
     ) -> QuantizeMethodBase | None:
         return None
 
-    def expert_format(self, layer_id: int) -> Literal["nvfp4", "mxfp8", "mxfp4"]:
+    def expert_format(
+        self, layer_id: int
+    ) -> Literal["nvfp4", "mxfp8", "mxfp4", "uint4"]:
         """`Inkling2MoE` quant format of a layer's routed experts."""
-        if self.quark_mxfp4:
-            return "mxfp4"
+        if self.quark_format is not None:
+            return self.quark_format
         return "mxfp8" if self.is_mxfp8_layer(layer_id) else "nvfp4"
 
     def is_mxfp8_layer(self, layer_id: int) -> bool:

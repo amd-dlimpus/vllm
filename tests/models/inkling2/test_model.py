@@ -753,6 +753,72 @@ def test_quark_mxfp4_export_quant_config(tmp_path):
     assert [quant_config.expert_format(i) for i in range(2)] == ["mxfp4"] * 2
 
 
+# The same of a Quark UINT4-AWQ export (uint4_wo_128: W4A16, asymmetric, one
+# scale and zero point per 128 weights).
+QUARK_UINT4_QUANTIZATION_CONFIG = {
+    **QUARK_MXFP4_QUANTIZATION_CONFIG,
+    "global_quant_config": {
+        "weight": {
+            "dtype": "uint4",
+            "is_dynamic": False,
+            "qscheme": "per_group",
+            "ch_axis": -1,
+            "group_size": 128,
+            "symmetric": False,
+            "round_method": "half_even",
+            "scale_type": "float",
+            "zero_point_type": "int32",
+        },
+        "input_tensors": None,
+        "output_tensors": None,
+        "bias": None,
+    },
+}
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="Quark exports are ROCm's")
+def test_quark_uint4_export_quant_config(tmp_path):
+    """A Quark UINT4 export selects Inkling2's UINT4 (W4A16) experts in every
+    layer."""
+    from vllm.config import LoadConfig, ModelConfig
+    from vllm.model_executor.model_loader.weight_utils import get_quant_config
+    from vllm.models.inkling2.quant_config import Inkling2QuantConfig
+
+    config = {**TINY_CONFIG, "quantization_config": QUARK_UINT4_QUANTIZATION_CONFIG}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    model_config = ModelConfig(
+        model=str(tmp_path), skip_tokenizer_init=True, tokenizer_mode="hf"
+    )
+    assert model_config.quantization == "inkling2"
+    quant_config = get_quant_config(model_config, LoadConfig())
+    assert isinstance(quant_config, Inkling2QuantConfig)
+    assert [quant_config.expert_format(i) for i in range(2)] == ["uint4"] * 2
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="Quark exports are ROCm's")
+@pytest.mark.parametrize(
+    "weight,input_tensors,message",
+    [
+        ({"group_size": 32}, None, "group_size"),
+        ({"symmetric": True}, None, "symmetric"),
+        ({}, {"dtype": "fp8_e4m3"}, "input_tensors must be null"),
+    ],
+)
+def test_quark_uint4_export_rejects_unsupported(weight, input_tensors, message):
+    from vllm.models.inkling2.quant_config import Inkling2QuantConfig
+
+    global_config = QUARK_UINT4_QUANTIZATION_CONFIG["global_quant_config"]
+    change = {
+        "global_quant_config": {
+            **global_config,
+            "weight": {**global_config["weight"], **weight},
+            "input_tensors": input_tensors,
+        }
+    }
+    with pytest.raises(ValueError, match=message):
+        Inkling2QuantConfig({**QUARK_UINT4_QUANTIZATION_CONFIG, **change})
+
+
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="Quark exports are ROCm's")
 @pytest.mark.parametrize(
     "change,message",

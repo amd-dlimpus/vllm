@@ -164,15 +164,16 @@ class Inkling2DecoderLayer(nn.Module):
         )
         self.mlp_norm = Inkling2RMSNorm(config.hidden_size, eps)
         # NVFP4 experts are requantized to MXFP4 at load, on gfx950 (A8W4;
-        # A4W4 for prefill tiles); MXFP4 (Quark) experts run the same way.
+        # A4W4 for prefill tiles); MXFP4 (Quark) experts run the same way, and
+        # UINT4 (Quark) experts on bf16 activations.
         quant_format = (
             quant_config.expert_format(layer_id) if quant_config is not None else None
         )
         if quant_format is None or (quant_format != "mxfp8" and not on_gfx950()):
             raise ValueError(
-                f"Inkling2 on ROCm runs MXFP8 experts, and NVFP4 or MXFP4 experts "
-                f"on gfx950 only (layer {layer_id}); use an all-MXFP8 checkpoint "
-                "such as Inkling-2-Small-MXFP8"
+                f"Inkling2 on ROCm runs MXFP8 experts, and NVFP4, MXFP4 or UINT4 "
+                f"experts on gfx950 only (layer {layer_id}); use an all-MXFP8 "
+                "checkpoint such as Inkling-2-Small-MXFP8"
             )
         self.mlp = Inkling2MoE(config, quant_format)
         self.attn_sconv, self.mlp_sconv = (

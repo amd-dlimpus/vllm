@@ -803,7 +803,8 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     time and run with MXFP8 activations (validated at `--tensor-parallel-size 8` on
     MI355X). AMD Quark MXFP4 exports (`quant_method: quark`, MXFP4 routed experts,
     everything else BF16) load on CDNA4 too, and their experts run as stored, the same
-    way. The MXFP8 checkpoint is validated at
+    way; Quark UINT4-AWQ exports (`uint4_wo_128`) run their experts with BF16
+    activations (W4A16). The MXFP8 checkpoint is validated at
     `--tensor-parallel-size 4` on MI355X and `--tensor-parallel-size 8` on MI300X, with
     DSpark speculative decoding enabled by the same `--speculative-config` as on CUDA.
     LoRA and `--enable-return-routed-experts` are not supported on ROCm.

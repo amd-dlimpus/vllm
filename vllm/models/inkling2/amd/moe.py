@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inkling2 mixture-of-experts layer (routed experts only, MXFP8, or NVFP4
-checkpoints requantized to MXFP4 at load on gfx950, or MXFP4 from AMD Quark
-exports, on gfx950).
+checkpoints requantized to MXFP4 at load on gfx950, or MXFP4 or UINT4 from AMD
+Quark exports, on gfx950).
 
 Experts are sharded contiguously over the TP group (EP size = TP size); each
 rank returns the full all-reduced bf16 output. Checkpoint names under
@@ -25,12 +25,12 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import is_weights_pre_processed, set_weight_attrs
 
-from .ops import triton_bmm
+from .ops import nvfp4_bmm, triton_bmm, uint4_bmm
 from .ops.activation import swiglu_quantize
 from .ops.moe import NUM_COUNTERS, combine, route
 from .ops.mxfp4 import mx_scale_view, nvfp4_to_mxfp4
 
-QuantFormat = Literal["nvfp4", "mxfp8", "mxfp4"]
+QuantFormat = Literal["nvfp4", "mxfp8", "mxfp4", "uint4"]
 
 
 class Inkling2Gate(nn.Module):
@@ -63,6 +63,8 @@ class Inkling2Experts(nn.Module):
         # load or reload of their tensors. MXFP4 (Quark) layers are stored in
         # that layout already.
         nvfp4 = self.nvfp4 = quant_format == "nvfp4"
+        # UINT4 (Quark AWQ) layers run on bf16 activations (W4A16).
+        self.uint4 = quant_format == "uint4"
         self._requantized = False
         # The weight loaders mark fresh NVFP4 bytes; load plans write past
         # them, so they refuse these layers as quantized on load.
@@ -84,6 +86,16 @@ class Inkling2Experts(nn.Module):
             if quant_format == "mxfp4":
                 self._register(f"{name}_weight", (n, k // 2), torch.uint8)
                 self._register(f"{name}_weight_scale", (n, k // 32), torch.uint8)
+                continue
+            if quant_format == "uint4":
+                # Quark's AutoAWQ layout: K-major int32 words of 8 output
+                # channels, a bf16 scale and a packed zero point per 128 inputs.
+                g = uint4_bmm.GROUP_SIZE
+                self._register(f"{name}_weight", (k, n // 8), torch.int32)
+                self._register(f"{name}_weight_scale", (k // g, n), torch.bfloat16)
+                self._register(
+                    f"{name}_weight_zero_point", (k // g, n // 8), torch.int32
+                )
                 continue
             self._register(f"{name}_weight", (n, k // 2), torch.uint8)
             self._register(f"{name}_weight_scale", (n, k // 16), torch.float8_e4m3fn)
@@ -149,6 +161,11 @@ class Inkling2Experts(nn.Module):
     def _gemm(self, quantized, name: str, tiles, plan) -> torch.Tensor:
         act, act_scale = quantized
         scale = getattr(self, f"{name}_weight_scale")
+        if self.uint4:
+            # bf16 `act` with, for w13, the token of each layout row.
+            zero_point = getattr(self, f"{name}_weight_zero_point")
+            weight = getattr(self, f"{name}_weight")
+            return uint4_bmm.bmm(act, weight, scale, zero_point, tiles, plan, act_scale)
         return triton_bmm.bmm(
             act,
             act_scale,
@@ -161,10 +178,15 @@ class Inkling2Experts(nn.Module):
     def forward(
         self, x: torch.Tensor, routing, quantized, plan: triton_bmm.ExpertPlan
     ) -> torch.Tensor:
-        """`routing` and `quantized` (`x` in the expert layout) are from
-        `ops.moe.route`. The routing weight is applied inside the SwiGLU,
-        before the down projection."""
+        """`routing` and `quantized` (`x` in the expert layout; UINT4 reads
+        `x` itself) are from `ops.moe.route`. The routing weight is applied
+        inside the SwiGLU, before the down projection."""
         src2dst, gammas, rows, tiles = routing
+        if self.uint4:
+            row_index, _ = nvfp4_bmm.layout_rows(
+                src2dst, None, tiles, None, None, self.topk, plan
+            )
+            quantized = (x, row_index)
         gate_up = self._gemm(quantized, "w13", tiles, plan)
         activated = swiglu_quantize(
             gate_up,
@@ -173,6 +195,7 @@ class Inkling2Experts(nn.Module):
             self.up_cap,
             (rows, tiles[2 * plan.max_ctas + 2 :], tiles[: plan.max_ctas]),
             plan.tile,
+            bf16=self.uint4,
             fp4=self.a4w4(plan),
         )
         del gate_up
@@ -210,6 +233,7 @@ class Inkling2MoE(nn.Module):
             experts.expert_bounds,
             plan,
             is_padding,
+            quantize=not experts.uint4,
             fp4=experts.a4w4(plan),
         )
         return experts(x, routing, quantized, plan)

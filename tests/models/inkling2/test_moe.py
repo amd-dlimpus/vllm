@@ -132,6 +132,41 @@ def random_mxfp4(*shape: int) -> tuple[torch.Tensor, torch.Tensor]:
     return values.to(torch.uint8), scales.to(torch.uint8)
 
 
+def pack_uint4(codes: torch.Tensor) -> torch.Tensor:
+    """int32 words of 8 uint4 codes of the last axis in AutoAWQ's order:
+    nibble i (bits 4i) holds code `[0, 2, 4, 6, 1, 3, 5, 7][i]` of the word."""
+    order = torch.tensor([0, 2, 4, 6, 1, 3, 5, 7], device=codes.device)
+    codes = codes.reshape(*codes.shape[:-1], -1, 8)[..., order].long()
+    words = (codes << torch.arange(0, 32, 4, device=codes.device)).sum(-1)
+    return torch.where(words >= 2**31, words - 2**32, words).int()
+
+
+def dequant_uint4(
+    weight: torch.Tensor, scale: torch.Tensor, zero_point: torch.Tensor
+) -> torch.Tensor:
+    """fp64 `[..., N, K]` of a Quark UINT4 export's `[..., K, N // 8]`
+    weight, `[..., K // 128, N]` scales and `[..., K // 128, N // 8]` zero
+    points: `(code - zero) * scale`."""
+    shifts = torch.tensor([0, 16, 4, 20, 8, 24, 12, 28], device=weight.device)
+
+    def unpack(words: torch.Tensor) -> torch.Tensor:
+        return ((words[..., None] >> shifts) & 0xF).flatten(-2).double()
+
+    zero = unpack(zero_point).repeat_interleave(128, -2)
+    w = (unpack(weight) - zero) * scale.double().repeat_interleave(128, -2)
+    return w.transpose(-1, -2)
+
+
+def random_uint4(*shape: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Packed weight, scales and zero points of random UINT4 `[..., N, K]`
+    weights, in a Quark export's layout."""
+    *lead, n, k = shape
+    codes = torch.randint(0, 16, (*lead, k, n), device="cuda")
+    zeros = torch.randint(0, 16, (*lead, k // 128, n), device="cuda")
+    scale = torch.rand(*lead, k // 128, n, device="cuda") * 0.02 + 0.005
+    return pack_uint4(codes), scale.bfloat16(), pack_uint4(zeros)
+
+
 def random_nvfp4(*shape: int) -> tuple[torch.Tensor, torch.Tensor]:
     values = torch.randint(0, 256, (*shape[:-1], shape[-1] // 2), device="cuda")
     scales = torch.rand(*shape[:-1], shape[-1] // 16, device="cuda") + 0.5
@@ -761,14 +796,18 @@ def _moe_reference(
     exp = moe.experts
     # ROCm's experts are MXFP8, or MXFP4 (uint8) requantized from NVFP4.
     nvfp4 = not _is_rocm and exp.nvfp4
-    quantize = _is_rocm or exp.sm100 or exp.sm120
+    # ROCm's UINT4 (Quark) experts keep bf16 activations (W4A16).
+    uint4 = _is_rocm and exp.uint4
+    quantize = not uint4 if _is_rocm else exp.sm100 or exp.sm120
     # ROCm prefill tiles with MXFP4 weights quantize activations to MXFP4.
     a4w4 = _is_rocm and exp.a4w4(exp.plan(x.shape[0]))
 
     def linear(a, name, e):
         prefix = f"experts.{name}_weight"
         w, s = weights[prefix][e], weights[f"{prefix}_scale"][e]
-        if nvfp4:
+        if uint4:
+            w = dequant_uint4(w, s, weights[f"{prefix}_zero_point"][e])
+        elif nvfp4:
             w = dequant_nvfp4(w, s).double()
             amax = weights[f"{prefix}_amax"][e]
             w = w * (amax / weights[f"{prefix}_outer_scale_denominator"]).double()
@@ -824,6 +863,13 @@ def _random_moe_weights(fmt: str) -> dict[str, torch.Tensor]:
     }
     for name, n, k in (("w13", 512, 512), ("w2", 512, 256)):
         prefix = f"experts.{name}_weight"
+        if fmt == "uint4":
+            (
+                weights[prefix],
+                weights[f"{prefix}_scale"],
+                weights[f"{prefix}_zero_point"],
+            ) = random_uint4(16, n, k)
+            continue
         weights[prefix], weights[f"{prefix}_scale"] = random_q(16, n, k)
         if fmt == "nvfp4":
             weights[f"{prefix}_amax"] = torch.rand(16, device="cuda") * 100 + 100
@@ -996,6 +1042,70 @@ def test_quark_mxfp4_layer_matches_reference(dist_init, tokens: int, prefill: bo
     if prefill:
         tokens = next(t for t in range(64, 4096) if moe.experts.plan(t).tile >= 128)
     assert moe.experts.a4w4(moe.experts.plan(tokens)) == prefill
+    x = torch.randn(tokens, 512, device="cuda").bfloat16()
+    out = moe(x)
+    ref = _moe_reference(moe, weights, x, MOE_CONFIG)
+    scale = ref.abs().max().item()
+    assert scale > 0.1
+    torch.testing.assert_close(out, ref, atol=1e-2 * scale, rtol=2e-2)
+
+
+requires_rocm = pytest.mark.skipif(
+    not _is_rocm, reason="UINT4 experts (Quark exports) are ROCm's"
+)
+
+
+@requires_rocm
+@pytest.mark.parametrize("tile", TILES)
+@pytest.mark.parametrize("n,k", [(256, 1024), (2304, 1152), (1152, 2304)])
+@pytest.mark.parametrize("counts", COUNTS)
+def test_uint4_bmm_matches_dequantized_matmul(
+    tile: int, n: int, k: int, counts: list[int]
+):
+    """UINT4 expert GEMM (bf16 activations, gathered rows) over tile-padded
+    expert segments equals an fp64 matmul of the dequantized weights,
+    rounded to bf16."""
+    from vllm.models.inkling2.amd.ops import uint4_bmm
+
+    torch.manual_seed(0)
+    weight, scale, zero_point = random_uint4(len(counts), n, k)
+    plan = bmm_module.expert_plan(sum(counts), 1, len(counts), tile)
+    act = torch.randn(plan.rows, k, device="cuda").bfloat16()
+    experts, limits, rows, start = [], [], [], 0
+    for expert, count in enumerate(counts):
+        for t in range(-(-count // tile)):
+            experts.append(expert)
+            limits.append(min(start + (t + 1) * tile, start + count))
+        rows += [(start + i, expert) for i in range(count)]
+        start += -(-count // tile) * tile
+    pad = [0] * (plan.max_ctas - len(experts))
+    tiles = torch.tensor(
+        experts + pad + limits + pad + [len(experts), start],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    # Layout rows read reversed activation rows, as a gather.
+    row_index = torch.arange(plan.rows, device="cuda").flip(0).int()
+    out = uint4_bmm.bmm(act, weight, scale, zero_point, tiles, plan, row_index)
+    index = torch.tensor([r for r, _ in rows], device="cuda")
+    expert = torch.tensor([e for _, e in rows], device="cuda")
+    a = act.double()[row_index.long()[index]]
+    w = dequant_uint4(weight, scale, zero_point)[expert]
+    ref = torch.einsum("rk,rnk->rn", a, w).bfloat16().float()
+    torch.testing.assert_close(
+        out[index].float(), ref, atol=1e-3 * ref.abs().max().item(), rtol=1e-2
+    )
+
+
+@requires_rocm
+@pytest.mark.parametrize("tokens", [3, 5, 33, 300])
+def test_uint4_layer_matches_reference(dist_init, tokens: int):
+    """Quark UINT4 experts (W4A16, routing weight before the down projection)
+    vs. a per-token loop over the dequantized experts, with fused and
+    separate routing, decode and prefill tiles."""
+    weights = _random_moe_weights("uint4")
+    moe = _build_moe("uint4", weights)
+    assert moe.experts.uint4 and not moe.experts.a4w4(moe.experts.plan(tokens))
     x = torch.randn(tokens, 512, device="cuda").bfloat16()
     out = moe(x)
     ref = _moe_reference(moe, weights, x, MOE_CONFIG)
