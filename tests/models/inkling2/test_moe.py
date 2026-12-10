@@ -861,6 +861,7 @@ def _mxfp4_weights(moe: "Inkling2MoE") -> dict[str, torch.Tensor]:
     return weights
 
 
+@pytest.mark.parametrize("a16", A16)
 @pytest.mark.parametrize("fmt", FORMATS)
 @pytest.mark.parametrize("tokens", [3, 5, 33])
 def test_moe_layer_matches_reference(dist_init, fmt: str, tokens: int, a16: bool):
